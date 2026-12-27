@@ -9,15 +9,122 @@ Exact end-to-end flow:
 4. Explicit approval + high-value (> ₹2,000) second confirmation places the order and opens
    the live order-tracking simulator (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED).
 """
+import base64
 import json
 import os
+import threading
+import time
 from pathlib import Path
 import requests
 import streamlit as st
 from app.cities import ALL_INDIA_CITIES, DATASET_CITIES
 
-API = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+API = os.getenv("API_BASE_URL", "").strip()
+if not API:
+    try:
+        API = str(st.secrets.get("API_BASE_URL", "")).strip()
+    except Exception:
+        API = ""
+API = (API or "http://127.0.0.1:8000").rstrip("/")
+
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 LOCAL_SESSIONS_FILE = Path(__file__).resolve().parent / ".local_sessions.json"
+
+
+@st.cache_data(show_spinner=False)
+def _asset_data_uri(filename: str) -> str:
+    """Embed local studio food photos as base64 data URIs so they always load on Streamlit Cloud."""
+    p = ASSETS_DIR / filename
+    if not p.exists():
+        return ""
+    mime = "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _fix_img_url(url: str | None) -> str:
+    """Rewrite localhost /assets/<file> URLs into inline data URIs for Streamlit Cloud browsers."""
+    if not url:
+        return ""
+    if "/assets/" in url and ("127.0.0.1" in url or "localhost" in url):
+        fname = url.rsplit("/assets/", 1)[-1].split("?")[0]
+        embedded = _asset_data_uri(fname)
+        if embedded:
+            return embedded
+    return url
+
+
+def _rewrite_images(obj):
+    if isinstance(obj, dict):
+        return {k: (_fix_img_url(v) if k == "image_url" else _rewrite_images(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_rewrite_images(x) for x in obj]
+    return obj
+
+
+@st.cache_resource(show_spinner=False)
+def _ensure_embedded_backend(api_url: str) -> bool:
+    """If API points to localhost and isn't running (e.g. Streamlit Community Cloud), auto-start it in-process."""
+    try:
+        r = requests.get(f"{api_url}/health", timeout=2)
+        if r.status_code == 200:
+            return True
+    except Exception:
+        pass
+
+    if "127.0.0.1" not in api_url and "localhost" not in api_url:
+        return False
+
+    # Seed SQLite DB inside cloud container if empty
+    from app.db import init_db, Session
+    from app.models import Restaurant
+    from app.importer import import_zip
+    init_db()
+    db = Session()
+    try:
+        if db.query(Restaurant).count() == 0:
+            zip_path = Path(__file__).resolve().parent / "data" / "twiggy_genie_v1.zip"
+            if zip_path.exists():
+                import_zip(db, str(zip_path), clear_existing=True, seed_offers=True)
+            else:
+                from scripts.seed_demo import seed_database
+                seed_database(db=db, reset=True)
+            try:
+                from scripts.add_hyderabad_desserts import run as _add_des
+                from scripts.add_hyderabad_fastfood import run as _add_ff
+                _add_des()
+                _add_ff()
+            except Exception:
+                pass
+    finally:
+        db.close()
+
+    # Launch uvicorn in background daemon thread inside the Streamlit Cloud container
+    import uvicorn
+    from app.main import app as fastapi_app
+
+    port = 8000
+    try:
+        port = int(api_url.rsplit(":", 1)[-1].split("/")[0])
+    except Exception:
+        port = 8000
+
+    def _serve():
+        cfg = uvicorn.Config(fastapi_app, host="127.0.0.1", port=port, log_level="warning")
+        srv = uvicorn.Server(cfg)
+        srv.install_signal_handlers = lambda: None
+        srv.run()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    for _ in range(40):
+        try:
+            r = requests.get(f"{api_url}/health", timeout=2)
+            if r.status_code == 200:
+                return True
+        except Exception:
+            time.sleep(0.25)
+    return False
 
 
 def _load_local_store() -> dict:
@@ -347,7 +454,7 @@ def _headers():
 def api_get(path: str, params=None):
     r = requests.get(f"{API}{path}", headers=_headers(), params=params, timeout=15)
     r.raise_for_status()
-    return r.json()
+    return _rewrite_images(r.json())
 
 
 def api_post(path: str, payload=None):
@@ -358,7 +465,7 @@ def api_post(path: str, payload=None):
         except Exception:
             detail = r.text
         raise RuntimeError(f"{r.status_code}: {detail}")
-    return r.json()
+    return _rewrite_images(r.json())
 
 
 def api_put(path: str, payload=None):
@@ -380,6 +487,7 @@ def api_delete(path: str):
 
 
 def check_health():
+    _ensure_embedded_backend(API)
     try:
         return requests.get(f"{API}/health", timeout=4).json()
     except Exception:
@@ -887,7 +995,7 @@ if nav in ("📊  Dashboard", "🛵  Food Order"):
                 st.rerun()
 
         # Dark Discount Voucher Banner
-        banner_img = f"{API}/assets/biryani.jpg"
+        banner_img = _fix_img_url(f"{API}/assets/biryani.jpg")
         st.markdown(
             f"""
             <div class="fm-banner">
