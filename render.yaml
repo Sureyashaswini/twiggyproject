@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: twiggy-genie-api
+    env: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        value: sqlite:///./twiggy.db
+      - key: MCP_DISABLE_HOST_CHECK
+        value: "1"

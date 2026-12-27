@@ -1,0 +1,1 @@
+Place the supplied challenge ZIP here. The generic importer is a starting point; map exact challenge fields in app/importer.py and verify all required records.
