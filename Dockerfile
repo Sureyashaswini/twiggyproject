@@ -5,7 +5,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
-RUN python scripts/seed_demo.py
+RUN python scripts/import_dataset.py data/twiggy_genie_v1.zip --reset && \
+    python scripts/add_hyderabad_desserts.py && \
+    python scripts/add_hyderabad_fastfood.py
 
 ENV MCP_DISABLE_HOST_CHECK=1
 ENV PORT=8000
